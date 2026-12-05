@@ -3,6 +3,7 @@ import argparse
 import base64
 import ipaddress
 import os
+import re
 import socket
 import struct
 import urllib.error
@@ -20,6 +21,14 @@ DEL_B64 = (
     "PE5ld1JlbW90ZUhvc3Q+e1JFTU9URX08L05ld1JlbW90ZUhvc3Q+PE5ld0V4dGVybmFsUG9ydD57"
     "UE9SVH08L05ld0V4dGVybmFsUG9ydD48TmV3UHJvdG9jb2w+e1BST1RPfTwvTmV3UHJvdG9jb2w+"
 )
+ADD_B64 = (
+    "PE5ld1JlbW90ZUhvc3Q+PC9OZXdSZW1vdGVIb3N0PjxOZXdFeHRlcm5hbFBvcnQ+e1BPUlR9PC9O"
+    "ZXdFeHRlcm5hbFBvcnQ+PE5ld1Byb3RvY29sPntQUk9UT308L05ld1Byb3RvY29sPjxOZXdJbnRl"
+    "cm5hbFBvcnQ+e1BPUlR9PC9OZXdJbnRlcm5hbFBvcnQ+PE5ld0ludGVybmFsQ2xpZW50PntDTElF"
+    "TlR9PC9OZXdJbnRlcm5hbENsaWVudD48TmV3RW5hYmxlZD4xPC9OZXdFbmFibGVkPjxOZXdQb3J0"
+    "TWFwcGluZ0Rlc2NyaXB0aW9uPntERVNDfTwvTmV3UG9ydE1hcHBpbmdEZXNjcmlwdGlvbj48TmV3"
+    "TGVhc2VEdXJhdGlvbj57TEVBU0V9PC9OZXdMZWFzZUR1cmF0aW9uPg=="
+)
 
 
 def b64d(s):
@@ -31,6 +40,11 @@ def strip_ns(elem):
         if "}" in el.tag:
             el.tag = el.tag.split("}", 1)[1]
     return elem
+
+
+def extract_upnp_error(err_body):
+    match = re.search(r"errorCode>(\d+)<", err_body)
+    return match.group(1) if match else "Unknown"
 
 
 def get_lan_ip():
@@ -84,21 +98,102 @@ def soap_call(control_url, service_type, action, body_xml=""):
     return strip_ns(ET.fromstring(res))
 
 
-def delete_mapping(control_url, service_type, protocol, ext_port, remote_host=""):
+def delete_mapping(control_url, service_type, protocol, ext_port, remote_host="", quiet=False):
     proto = protocol.upper()
     body = b64d(DEL_B64).format(REMOTE=remote_host, PORT=ext_port, PROTO=proto)
     try:
         soap_call(control_url, service_type, "DeletePortMapping", body)
-        print(f"[SUCCESS] Deleted UPnP mapping: {proto} external port {ext_port}")
+        if not quiet:
+            print(f"[SUCCESS] Deleted UPnP mapping: {proto} external port {ext_port}")
+        return True
     except urllib.error.HTTPError as e:
         err_body = e.read().decode(errors="ignore")
-        print(f"[FAILED] Router rejected deletion of {proto} {ext_port} (HTTP {e.code}).")
-        if "714" in err_body:
-            print("         Reason: Error 714 (NoSuchEntryInArray - mapping does not exist).")
-        elif "606" in err_body:
-            print("         Reason: Error 606 (Action Not Authorized - router restricts deletion to requesting IP).")
+        if not quiet:
+            print(f"[FAILED] Router rejected deletion of {proto} {ext_port} (HTTP {e.code}).")
+            if "714" in err_body:
+                print("         Reason: Error 714 (NoSuchEntryInArray - mapping does not exist).")
+            elif "606" in err_body:
+                print("         Reason: Error 606 (Action Not Authorized - router restricts deletion to requesting IP).")
+        return False
     except Exception as e:
-        print(f"[FAILED] Error deleting mapping: {e}")
+        if not quiet:
+            print(f"[FAILED] Error deleting mapping: {e}")
+        return False
+
+
+def test_port_mapping(gw, local_ip, target_ip=None):
+    control_url = gw["control_url"]
+    st = gw["service_type"]
+
+    if not target_ip:
+        prefix = ".".join(local_ip.split(".")[:3])
+        target_ip = f"{prefix}.253" if local_ip.endswith(".254") else f"{prefix}.254"
+
+    used_ports = {
+        (m["protocol"].upper(), int(m["external_port"]))
+        for m in get_port_mappings(control_url, st)
+        if m["external_port"].isdigit()
+    }
+    probe_port = 54321
+    while ("UDP", probe_port) in used_ports:
+        probe_port += 1
+
+    print("=" * 95)
+    print(f"UPnP Security Probe -> {gw['friendly_name']} ({gw['gateway_ip']})")
+    print("=" * 95)
+    print(f"Source LAN IP:  {local_ip}")
+    print(f"Target LAN IP:  {target_ip}")
+    print(f"Probe Port:     UDP {probe_port} (temporary; auto-deleted immediately)\n")
+
+    def try_add(client, lease_sec):
+        body = b64d(ADD_B64).format(
+            PORT=probe_port,
+            PROTO="UDP",
+            CLIENT=client,
+            DESC="upnp_audit_probe",
+            LEASE=lease_sec,
+        )
+        created = False
+        try:
+            soap_call(control_url, st, "AddPortMapping", body)
+            created = True
+            return True, None
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode(errors="ignore")
+            return False, (e.code, extract_upnp_error(err_body))
+        except Exception as e:
+            return False, (0, str(e))
+        finally:
+            if created:
+                cleaned = delete_mapping(control_url, st, "UDP", probe_port, quiet=True)
+                if cleaned:
+                    print(f"[CLEANUP] Removed temporary mapping UDP {probe_port}.")
+                else:
+                    print(f"[WARNING] Failed to auto-remove UDP {probe_port}; delete manually!")
+
+    ok, err = try_add(target_ip, 0)
+    if ok:
+        print(f"[OPEN] Cross-device mapping ALLOWED: {local_ip} mapped UDP {probe_port} -> {target_ip}:{probe_port} (secure_mode is OFF).")
+        print("[OPEN] Permanent (0s) lease duration ALLOWED.")
+        print()
+        return
+
+    http_code, upnp_code = err
+    if upnp_code == "606":
+        print(f"[SECURE] Cross-device mapping BLOCKED (HTTP {http_code}, UPnP Error 606 - secure_mode is ON).")
+        ok_self, err_self = try_add(local_ip, 0)
+        if ok_self:
+            print(f"[OPEN] Self-mapping with Permanent (0s) lease ALLOWED for {local_ip}.")
+        else:
+            print(f"[INFO] Self-mapping with 0s lease rejected (HTTP {err_self[0]}, UPnP Error {err_self[1]}).")
+    else:
+        print(f"[INFO] Cross-device + 0s lease rejected (HTTP {http_code}, UPnP Error {upnp_code}).")
+        ok_timed, err_timed = try_add(target_ip, 60)
+        if ok_timed:
+            print(f"[OPEN] Cross-device mapping ALLOWED with finite (60s) lease (secure_mode is OFF; 0s leases blocked).")
+        else:
+            print(f"[SECURE] Cross-device mapping with 60s lease also rejected (HTTP {err_timed[0]}, UPnP Error {err_timed[1]}).")
+    print()
 
 
 def probe_natpmp_pcp(gateway_ip, local_ip):
@@ -250,6 +345,13 @@ def main():
         metavar=("PROTO", "PORT"),
         help="Delete a UPnP mapping: --delete PROTO EXT_PORT [REMOTE_HOST]",
     )
+    parser.add_argument(
+        "--test-map",
+        nargs="?",
+        const="AUTO",
+        metavar="TARGET_IP",
+        help="Probe cross-device mapping (secure_mode) and permanent lease behavior safely",
+    )
     args = parser.parse_args()
 
     if args.delete and len(args.delete) not in (2, 3):
@@ -266,6 +368,10 @@ def main():
         remote = args.delete[2] if len(args.delete) == 3 else ""
         for gw in gateways:
             delete_mapping(gw["control_url"], gw["service_type"], proto, port, remote)
+    elif args.test_map:
+        target = None if args.test_map == "AUTO" else args.test_map
+        for gw in gateways:
+            test_port_mapping(gw, local_ip, target)
     else:
         for gw in gateways:
             st = gw["service_type"]
@@ -275,7 +381,7 @@ def main():
 
             print("=" * 95)
             print(f"Router:       {dev_name} ({model})" if model else f"Router:       {dev_name}")
-            print(f"UPnP Spec:    {gw['igd_version']} ({st.split(':')[-2]}:{st.split(':')[-1]})")
+            print(f"UPnP Spec:    {igd_ver} ({st.split(':')[-2]}:{st.split(':')[-1]})")
             print(f"Descriptor:   {gw['location']}")
 
             try:
@@ -306,7 +412,7 @@ def main():
         print("Possible causes: UPnP is disabled, Windows network is set to 'Public', or a VPN is active.\n")
         gateway_ips.add(".".join(local_ip.split(".")[:3]) + ".1")
 
-    if not args.delete:
+    if not args.delete and not args.test_map:
         for gw in sorted(gateway_ips):
             probe_natpmp_pcp(gw, local_ip)
 
@@ -314,6 +420,7 @@ def main():
     print("-" * 95)
     print("Commands:")
     print(f"  Delete a mapping:  python {script_name} --delete PROTO EXT_PORT [REMOTE_HOST]")
+    print(f"  Test security:     python {script_name} --test-map [TARGET_IP]")
     print(f"  Show help:         python {script_name} --help")
     print("-" * 95)
 
