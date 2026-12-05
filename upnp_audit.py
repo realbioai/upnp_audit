@@ -2,6 +2,7 @@
 import argparse
 import base64
 from datetime import datetime, timezone
+import http.client
 import ipaddress
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import socket
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -94,15 +96,60 @@ def check_cgnat(ip_str):
         return ""
 
 
-def soap_call(control_url, service_type, action, body_xml=""):
+def _is_transient_disconnect(exc):
+    transient = (http.client.RemoteDisconnected, ConnectionResetError, TimeoutError, socket.timeout)
+    if isinstance(exc, transient):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, transient):
+        return True
+    return False
+
+
+def soap_call(control_url, service_type, action, body_xml="", retries=3):
     soap = b64d(SOAP_B64).format(ACTION=action, SERVICE=service_type, BODY=body_xml).encode()
-    req = urllib.request.Request(control_url, data=soap, headers={
-        "Content-Type": 'text/xml; charset="utf-8"',
-        "SOAPAction": f'"{service_type}#{action}"',
-        "Connection": "close",
-    })
-    res = urllib.request.urlopen(req, timeout=2).read()
-    return strip_ns(ET.fromstring(res))
+    for attempt in range(retries):
+        req = urllib.request.Request(control_url, data=soap, headers={
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": f'"{service_type}#{action}"',
+            "Connection": "close",
+        })
+        try:
+            res = urllib.request.urlopen(req, timeout=3).read()
+            return strip_ns(ET.fromstring(res))
+        except Exception as exc:
+            if attempt < retries - 1 and _is_transient_disconnect(exc):
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            raise
+
+
+def check_specific_mapping(control_url, service_type, protocol, ext_port, remote_host=""):
+    proto = protocol.upper()
+    body = b64d(DEL_B64).format(REMOTE=remote_host, PORT=ext_port, PROTO=proto)
+    try:
+        tree = soap_call(control_url, service_type, "GetSpecificPortMappingEntry", body)
+        get = lambda tag: (tree.findtext(f".//{tag}") or "").strip()
+        client_ip = get("NewInternalClient")
+        int_port = get("NewInternalPort")
+        enabled = get("NewEnabled")
+        lease_raw = get("NewLeaseDuration")
+        desc = get("NewPortMappingDescription")
+        host = resolve_hostname(client_ip)
+        host_suffix = f" ({host})" if host else ""
+        remote_disp = remote_host if remote_host else "*"
+        print(
+            f"[FOUND] {proto} {ext_port} -> {client_ip}:{int_port}{host_suffix} "
+            f"(Remote: {remote_disp}, Enabled: {enabled}, Lease: {format_lease(lease_raw)}, Desc: {desc})"
+        )
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode(errors="ignore")
+        upnp_code = extract_upnp_error(err_body)
+        if upnp_code == "714":
+            print(f"[NOT MAPPED] {proto} external port {ext_port} has no active UPnP mapping (Error 714).")
+        else:
+            print(f"[FAILED] Router rejected query for {proto} {ext_port} (HTTP {e.code}, UPnP Error {upnp_code}).")
+    except Exception as e:
+        print(f"[FAILED] Error querying {proto} {ext_port}: {type(e).__name__}: {e}")
 
 
 def delete_mapping(control_url, service_type, protocol, ext_port, remote_host="", quiet=False):
@@ -326,7 +373,7 @@ def _parse_igd_descriptor(location, timeout=2.0):
     base_url = "/".join(location.split("/")[:3])
     gw_host = location.split("/")[2].split(":")[0]
 
-    found = []
+    by_control = {}
     v6_info = None
     for service in root.findall(".//service"):
         st = (service.findtext("serviceType") or "").strip()
@@ -341,16 +388,18 @@ def _parse_igd_descriptor(location, timeout=2.0):
             dev_name = (root.findtext(".//friendlyName") or "Unknown").strip()
             model = (root.findtext(".//modelDescription") or root.findtext(".//modelName") or "").strip()
             igd_ver = "IGDv2" if st.endswith(":2") else "IGDv1"
-            found.append({
-                "friendly_name": dev_name,
-                "model": model,
-                "location": location,
-                "gateway_ip": gw_host,
-                "service_type": st,
-                "control_url": control_url,
-                "igd_version": igd_ver,
-            })
-    return gw_host, found, v6_info
+            existing = by_control.get(control_url)
+            if not existing or (igd_ver == "IGDv2" and existing["igd_version"] != "IGDv2"):
+                by_control[control_url] = {
+                    "friendly_name": dev_name,
+                    "model": model,
+                    "location": location,
+                    "gateway_ip": gw_host,
+                    "service_type": st,
+                    "control_url": control_url,
+                    "igd_version": igd_ver,
+                }
+    return gw_host, list(by_control.values()), v6_info
 
 
 def discover_igds(local_ip, target_gateway=None):
@@ -514,6 +563,12 @@ def main():
         help="Bypass SSDP multicast and query a gateway IP or descriptor URL directly",
     )
     parser.add_argument(
+        "--check-port",
+        nargs="+",
+        metavar=("PROTO", "PORT"),
+        help="Query a single mapping via GetSpecificPortMappingEntry: --check-port PROTO EXT_PORT [REMOTE_HOST]",
+    )
+    parser.add_argument(
         "--delete",
         nargs="+",
         metavar=("PROTO", "PORT"),
@@ -538,11 +593,14 @@ def main():
     )
     args = parser.parse_args()
 
-    if sum(bool(x) for x in (args.delete, args.test_map, args.purge, args.json)) > 1:
-        parser.error("Use only one mode flag at a time: --delete, --purge, --test-map, or --json")
+    if sum(bool(x) for x in (args.delete, args.check_port, args.test_map, args.purge, args.json)) > 1:
+        parser.error("Use only one mode flag at a time: --check-port, --delete, --purge, --test-map, or --json")
 
     if args.delete and len(args.delete) not in (2, 3):
         parser.error("--delete requires 2 or 3 arguments: PROTO EXT_PORT [REMOTE_HOST]")
+
+    if args.check_port and len(args.check_port) not in (2, 3):
+        parser.error("--check-port requires 2 or 3 arguments: PROTO EXT_PORT [REMOTE_HOST]")
 
     local_ip = get_lan_ip()
     if not args.json:
@@ -551,7 +609,13 @@ def main():
 
     gateways, gateway_ips = discover_igds(local_ip, target_gateway=args.gateway)
 
-    if args.delete:
+    if args.check_port:
+        proto = args.check_port[0]
+        port = args.check_port[1]
+        remote = args.check_port[2] if len(args.check_port) == 3 else ""
+        for gw in gateways:
+            check_specific_mapping(gw["control_url"], gw["service_type"], proto, port, remote)
+    elif args.delete:
         proto = args.delete[0]
         port = args.delete[1]
         remote = args.delete[2] if len(args.delete) == 3 else ""
@@ -624,6 +688,8 @@ def main():
 
                 if enum_error:
                     print(f"[WARNING] Mapping enumeration interrupted: {enum_error}")
+                    if "at index 0" in enum_error and ("RemoteDisconnected" in enum_error or "606" in enum_error):
+                        print("          Hint: Some ISP routers block port-table listing in firmware. Try --test-map or --check-port.")
                 elif not mappings:
                     print("No active UPnP port mappings found.")
                 print()
@@ -641,7 +707,7 @@ def main():
         else:
             gateway_ips.add(".".join(local_ip.split(".")[:3]) + ".1")
 
-    if not args.delete and not args.test_map and not args.purge:
+    if not args.delete and not args.check_port and not args.test_map and not args.purge:
         probe_results = []
         for gw in sorted(gateway_ips):
             probe_results.append(probe_natpmp_pcp(gw, local_ip, quiet=args.json))
@@ -664,6 +730,7 @@ def main():
     print(SEP_DASH)
     print("Commands:")
     print(f"  Direct gateway:    {cmd_prefix} --gateway ROUTER_IP")
+    print(f"  Check a port:      {cmd_prefix} --check-port PROTO EXT_PORT")
     print(f"  Delete a mapping:  {cmd_prefix} --delete PROTO EXT_PORT [REMOTE_HOST]")
     print(f"  Purge all rules:   {cmd_prefix} --purge")
     print(f"  Test security:     {cmd_prefix} --test-map [TARGET_IP]")
