@@ -456,14 +456,35 @@ def get_port_mappings(control_url, service_type):
 # --- END OF PART 3 ---
 
 def pause_if_standalone_console():
-    if os.name != "nt":
+    if os.name != "nt" or not sys.stdout.isatty():
         return
     try:
         import ctypes
-        arr = (ctypes.c_uint * 2)()
-        count = ctypes.windll.kernel32.GetConsoleProcessList(arr, 2)
-        if count == 1:
-            input("\nPress Enter to exit...")
+        kernel32 = ctypes.windll.kernel32
+        arr = ctypes.ARRAY(ctypes.c_uint, 16)()
+        count = kernel32.GetConsoleProcessList(arr, 16)
+        if count > 16:
+            arr = ctypes.ARRAY(ctypes.c_uint, count)()
+            count = kernel32.GetConsoleProcessList(arr, count)
+
+        shells = {
+            "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe",
+            "sh.exe", "zsh.exe", "fish.exe", "mintty.exe",
+            "conemu.exe", "conemu64.exe", "cmder.exe",
+        }
+        for i in range(count):
+            h = kernel32.OpenProcess(0x1000, False, arr[i])
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(260)
+                    size = ctypes.c_uint(260)
+                    if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                        if os.path.basename(buf.value).lower() in shells:
+                            return
+                finally:
+                    kernel32.CloseHandle(h)
+
+        input("\nPress Enter to exit...")
     except Exception:
         pass
 
