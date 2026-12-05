@@ -96,6 +96,17 @@ def check_cgnat(ip_str):
         return ""
 
 
+def _is_connection_refused(exc):
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        if isinstance(exc.reason, ConnectionRefusedError):
+            return True
+        if getattr(exc.reason, "errno", None) in (61, 111, 10061):
+            return True
+    return getattr(exc, "errno", None) in (61, 111, 10061)
+
+
 def _is_transient_disconnect(exc):
     transient = (http.client.RemoteDisconnected, ConnectionResetError, TimeoutError, socket.timeout)
     if isinstance(exc, transient):
@@ -107,6 +118,7 @@ def _is_transient_disconnect(exc):
 
 def soap_call(control_url, service_type, action, body_xml="", retries=3):
     soap = b64d(SOAP_B64).format(ACTION=action, SERVICE=service_type, BODY=body_xml).encode()
+    first_exc = None
     for attempt in range(retries):
         req = urllib.request.Request(control_url, data=soap, headers={
             "Content-Type": 'text/xml; charset="utf-8"',
@@ -117,6 +129,10 @@ def soap_call(control_url, service_type, action, body_xml="", retries=3):
             res = urllib.request.urlopen(req, timeout=3).read()
             return strip_ns(ET.fromstring(res))
         except Exception as exc:
+            if first_exc is None:
+                first_exc = exc
+            elif _is_connection_refused(exc) and not _is_connection_refused(first_exc):
+                raise first_exc
             if attempt < retries - 1 and _is_transient_disconnect(exc):
                 time.sleep(0.25 * (attempt + 1))
                 continue
@@ -186,6 +202,7 @@ def test_port_mapping(gw, local_ip, target_ip=None):
     mappings, enum_err = get_port_mappings(control_url, st)
     if enum_err:
         print(f"[WARNING] Port mapping enumeration error: {enum_err}")
+        time.sleep(0.5)
 
     used_ports = {
         (m["protocol"].upper(), m["external_port"])
@@ -220,7 +237,7 @@ def test_port_mapping(gw, local_ip, target_ip=None):
             err_body = e.read().decode(errors="ignore")
             return False, (e.code, extract_upnp_error(err_body))
         except Exception as e:
-            return False, (0, str(e))
+            return False, (0, f"{type(e).__name__}: {e}")
         finally:
             if created:
                 cleaned = delete_mapping(control_url, st, "UDP", probe_port, quiet=True)
@@ -236,11 +253,17 @@ def test_port_mapping(gw, local_ip, target_ip=None):
         return
 
     http_code, upnp_code = err
+    if http_code == 0:
+        print(f"[ERROR] UPnP service unreachable or dropped connection during probe ({upnp_code}).\n")
+        return
+
     if upnp_code == "606":
         print(f"[SECURE] Cross-device mapping BLOCKED (HTTP {http_code}, UPnP Error 606 - secure_mode is ON).")
         ok_self, err_self = try_add(local_ip, 0)
         if ok_self:
             print(f"[OPEN] Self-mapping with Permanent (0s) lease ALLOWED for {local_ip}.")
+        elif err_self[0] == 0:
+            print(f"[ERROR] Self-mapping probe interrupted ({err_self[1]}).")
         else:
             print(f"[INFO] Self-mapping with 0s lease rejected (HTTP {err_self[0]}, UPnP Error {err_self[1]}).")
     else:
@@ -248,6 +271,8 @@ def test_port_mapping(gw, local_ip, target_ip=None):
         ok_timed, err_timed = try_add(target_ip, 60)
         if ok_timed:
             print(f"[OPEN] Cross-device mapping ALLOWED with finite (60s) lease (secure_mode is OFF; 0s leases blocked).")
+        elif err_timed[0] == 0:
+            print(f"[ERROR] Timed-lease probe interrupted ({err_timed[1]}).")
         else:
             print(f"[SECURE] Cross-device mapping with 60s lease also rejected (HTTP {err_timed[0]}, UPnP Error {err_timed[1]}).")
     print()
@@ -688,8 +713,10 @@ def main():
 
                 if enum_error:
                     print(f"[WARNING] Mapping enumeration interrupted: {enum_error}")
-                    if "at index 0" in enum_error and ("RemoteDisconnected" in enum_error or "606" in enum_error):
-                        print("          Hint: Some ISP routers block port-table listing in firmware. Try --test-map or --check-port.")
+                    if "at index 0" in enum_error and any(
+                        k in enum_error for k in ("RemoteDisconnected", "10061", "ConnectionRefusedError", "606")
+                    ):
+                        print("          Hint: Some ISP routers block or crash on port-table listing in firmware. Try --test-map or --check-port.")
                 elif not mappings:
                     print("No active UPnP port mappings found.")
                 print()
