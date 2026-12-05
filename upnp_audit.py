@@ -10,6 +10,9 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
+SEP_EQ = "".ljust(95, "=")
+SEP_DASH = "".ljust(95, "-")
+
 SOAP_B64 = (
     "PD94bWwgdmVyc2lvbj0iMS4wIj8+PHM6RW52ZWxvcGUgeG1sbnM6cz0iaHR0cDovL3NjaGVtYXMu"
     "eG1sc29hcC5vcmcvc29hcC9lbnZlbG9wZS8iIHM6ZW5jb2RpbmdTdHlsZT0iaHR0cDovL3NjaGVt"
@@ -43,7 +46,7 @@ def strip_ns(elem):
 
 
 def extract_upnp_error(err_body):
-    match = re.search(r"errorCode>(\d+)<", err_body)
+    match = re.search(r"errorCode\x3e(\d+)\x3c", err_body)
     return match.group(1) if match else "Unknown"
 
 
@@ -119,7 +122,7 @@ def delete_mapping(control_url, service_type, protocol, ext_port, remote_host=""
         if not quiet:
             print(f"[FAILED] Error deleting mapping: {e}")
         return False
-
+# --- END OF PART 1 ---
 
 def test_port_mapping(gw, local_ip, target_ip=None):
     control_url = gw["control_url"]
@@ -138,9 +141,9 @@ def test_port_mapping(gw, local_ip, target_ip=None):
     while ("UDP", probe_port) in used_ports:
         probe_port += 1
 
-    print("=" * 95)
+    print(SEP_EQ)
     print(f"UPnP Security Probe -> {gw['friendly_name']} ({gw['gateway_ip']})")
-    print("=" * 95)
+    print(SEP_EQ)
     print(f"Source LAN IP:  {local_ip}")
     print(f"Target LAN IP:  {target_ip}")
     print(f"Probe Port:     UDP {probe_port} (temporary; auto-deleted immediately)\n")
@@ -174,8 +177,7 @@ def test_port_mapping(gw, local_ip, target_ip=None):
     ok, err = try_add(target_ip, 0)
     if ok:
         print(f"[OPEN] Cross-device mapping ALLOWED: {local_ip} mapped UDP {probe_port} -> {target_ip}:{probe_port} (secure_mode is OFF).")
-        print("[OPEN] Permanent (0s) lease duration ALLOWED.")
-        print()
+        print("[OPEN] Permanent (0s) lease duration ALLOWED.\n")
         return
 
     http_code, upnp_code = err
@@ -196,10 +198,53 @@ def test_port_mapping(gw, local_ip, target_ip=None):
     print()
 
 
+def purge_mappings(gateways):
+    targets = []
+    for gw in gateways:
+        mappings = get_port_mappings(gw["control_url"], gw["service_type"])
+        for m in mappings:
+            targets.append((gw, m))
+
+    if not targets:
+        print("No active UPnP port mappings found to purge.\n")
+        return
+
+    print(SEP_EQ)
+    print(f"Found {len(targets)} active UPnP port mapping(s) queued for deletion:")
+    print(SEP_EQ)
+    print(f"{'ROUTER':<14} {'PROTO':<6} {'EXT PORT':<9} {'INTERNAL CLIENT:PORT':<30} {'REMOTE':<9} DESCRIPTION")
+    print(SEP_DASH)
+    for gw, m in targets:
+        int_target = f"{m['internal_client']}:{m['internal_port']}{m['hostname']}"
+        print(
+            f"{gw['friendly_name'][:13]:<14} {m['protocol']:<6} {m['external_port']:<9} "
+            f"{int_target:<30} {m['remote_host']:<9} {m['description']}"
+        )
+    print(SEP_DASH)
+
+    try:
+        ans = input(f"Delete all {len(targets)} mapping(s)? [y/N]: ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print("\nPurge aborted.\n")
+        return
+
+    if ans not in ("y", "yes"):
+        print("Purge cancelled. No mappings were modified.\n")
+        return
+
+    print()
+    deleted = 0
+    for gw, m in targets:
+        remote = "" if m["remote_host"] == chr(42) else m["remote_host"]
+        if delete_mapping(gw["control_url"], gw["service_type"], m["protocol"], m["external_port"], remote):
+            deleted += 1
+    print(f"\nPurge complete: {deleted}/{len(targets)} mapping(s) removed.\n")
+# --- END OF PART 2 ---
+
 def probe_natpmp_pcp(gateway_ip, local_ip):
-    print("=" * 95)
+    print(SEP_EQ)
     print(f"NAT-PMP / PCP Probe -> Gateway {gateway_ip}:5351")
-    print("=" * 95)
+    print(SEP_EQ)
     natpmp_status = "Disabled / Filtered (No response)"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((local_ip, 0))
@@ -224,7 +269,7 @@ def probe_natpmp_pcp(gateway_ip, local_ip):
     sock.bind((local_ip, 0))
     sock.settimeout(1.5)
     try:
-        client_ipv6 = b"\x00" * 10 + b"\xff\xff" + socket.inet_aton(local_ip)
+        client_ipv6 = bytes(10) + b"\xff\xff" + socket.inet_aton(local_ip)
         pcp_pkt = struct.pack("!BBHI16s", 2, 0, 0, 0, client_ipv6)
         sock.sendto(pcp_pkt, (gateway_ip, 5351))
         data, _ = sock.recvfrom(64)
@@ -324,7 +369,7 @@ def get_port_mappings(control_url, service_type):
                 "internal_client": client_ip,
                 "internal_port": get("NewInternalPort"),
                 "hostname": resolve_hostname(client_ip),
-                "remote_host": get("NewRemoteHost") or "*",
+                "remote_host": get("NewRemoteHost") or chr(42),
                 "lease_seconds": lease_raw,
                 "lease_formatted": format_lease(lease_raw),
                 "description": get("NewPortMappingDescription"),
@@ -333,7 +378,7 @@ def get_port_mappings(control_url, service_type):
         except Exception:
             break
     return mappings
-
+# --- END OF PART 3 ---
 
 def main():
     parser = argparse.ArgumentParser(
@@ -346,6 +391,11 @@ def main():
         help="Delete a UPnP mapping: --delete PROTO EXT_PORT [REMOTE_HOST]",
     )
     parser.add_argument(
+        "--purge",
+        action="store_true",
+        help="Interactively review and delete all active UPnP mappings",
+    )
+    parser.add_argument(
         "--test-map",
         nargs="?",
         const="AUTO",
@@ -353,6 +403,9 @@ def main():
         help="Probe cross-device mapping (secure_mode) and permanent lease behavior safely",
     )
     args = parser.parse_args()
+
+    if sum(bool(x) for x in (args.delete, args.test_map, args.purge)) > 1:
+        parser.error("Use only one action flag at a time: --delete, --purge, or --test-map")
 
     if args.delete and len(args.delete) not in (2, 3):
         parser.error("--delete requires 2 or 3 arguments: PROTO EXT_PORT [REMOTE_HOST]")
@@ -372,6 +425,8 @@ def main():
         target = None if args.test_map == "AUTO" else args.test_map
         for gw in gateways:
             test_port_mapping(gw, local_ip, target)
+    elif args.purge:
+        purge_mappings(gateways)
     else:
         for gw in gateways:
             st = gw["service_type"]
@@ -379,7 +434,7 @@ def main():
             dev_name = gw["friendly_name"]
             model = gw["model"]
 
-            print("=" * 95)
+            print(SEP_EQ)
             print(f"Router:       {dev_name} ({model})" if model else f"Router:       {dev_name}")
             print(f"UPnP Spec:    {gw['igd_version']} ({st.split(':')[-2]}:{st.split(':')[-1]})")
             print(f"Descriptor:   {gw['location']}")
@@ -391,9 +446,9 @@ def main():
             except Exception:
                 print("WAN IP:       Could not query")
 
-            print("=" * 95)
+            print(SEP_EQ)
             print(f"{'PROTO':<6} {'EXT PORT':<9} {'INTERNAL CLIENT:PORT':<34} {'REMOTE':<9} {'LEASE':<12} DESCRIPTION")
-            print("-" * 95)
+            print(SEP_DASH)
 
             mappings = get_port_mappings(control_url, st)
             for m in mappings:
@@ -412,17 +467,18 @@ def main():
         print("Possible causes: UPnP is disabled, Windows network is set to 'Public', or a VPN is active.\n")
         gateway_ips.add(".".join(local_ip.split(".")[:3]) + ".1")
 
-    if not args.delete and not args.test_map:
+    if not args.delete and not args.test_map and not args.purge:
         for gw in sorted(gateway_ips):
             probe_natpmp_pcp(gw, local_ip)
 
     script_name = os.path.basename(__file__)
-    print("-" * 95)
+    print(SEP_DASH)
     print("Commands:")
     print(f"  Delete a mapping:  python {script_name} --delete PROTO EXT_PORT [REMOTE_HOST]")
+    print(f"  Purge all rules:   python {script_name} --purge")
     print(f"  Test security:     python {script_name} --test-map [TARGET_IP]")
     print(f"  Show help:         python {script_name} --help")
-    print("-" * 95)
+    print(SEP_DASH)
 
 
 if __name__ == "__main__":
