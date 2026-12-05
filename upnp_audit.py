@@ -99,6 +99,7 @@ def soap_call(control_url, service_type, action, body_xml=""):
     req = urllib.request.Request(control_url, data=soap, headers={
         "Content-Type": 'text/xml; charset="utf-8"',
         "SOAPAction": f'"{service_type}#{action}"',
+        "Connection": "close",
     })
     res = urllib.request.urlopen(req, timeout=2).read()
     return strip_ns(ET.fromstring(res))
@@ -135,9 +136,13 @@ def test_port_mapping(gw, local_ip, target_ip=None):
         prefix = ".".join(local_ip.split(".")[:3])
         target_ip = f"{prefix}.253" if local_ip.endswith(".254") else f"{prefix}.254"
 
+    mappings, enum_err = get_port_mappings(control_url, st)
+    if enum_err:
+        print(f"[WARNING] Port mapping enumeration error: {enum_err}")
+
     used_ports = {
         (m["protocol"].upper(), m["external_port"])
-        for m in get_port_mappings(control_url, st)
+        for m in mappings
         if isinstance(m["external_port"], int)
     }
     probe_port = 54321
@@ -204,7 +209,9 @@ def test_port_mapping(gw, local_ip, target_ip=None):
 def purge_mappings(gateways):
     targets = []
     for gw in gateways:
-        mappings = get_port_mappings(gw["control_url"], gw["service_type"])
+        mappings, enum_err = get_port_mappings(gw["control_url"], gw["service_type"])
+        if enum_err:
+            print(f"[WARNING] {gw['friendly_name']}: incomplete mapping enumeration ({enum_err})")
         for m in mappings:
             targets.append((gw, m))
 
@@ -428,6 +435,7 @@ def discover_igds(local_ip, target_gateway=None):
 
 def get_port_mappings(control_url, service_type):
     mappings = []
+    enum_error = None
     idx = 0
     while True:
         try:
@@ -450,9 +458,16 @@ def get_port_mappings(control_url, service_type):
                 "description": get("NewPortMappingDescription"),
             })
             idx += 1
-        except Exception:
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode(errors="ignore")
+            upnp_code = extract_upnp_error(err_body)
+            if upnp_code != "713":
+                enum_error = f"HTTP {e.code} (UPnP Error {upnp_code}) at index {idx}"
             break
-    return mappings
+        except Exception as e:
+            enum_error = f"{type(e).__name__}: {e} at index {idx}"
+            break
+    return mappings, enum_error
 # --- END OF PART 3 ---
 
 def pause_if_standalone_console():
@@ -569,7 +584,7 @@ def main():
             else:
                 v6_status = "Not advertised (no WANIPv6FirewallControl service)"
 
-            mappings = get_port_mappings(control_url, st)
+            mappings, enum_error = get_port_mappings(control_url, st)
 
             if args.json:
                 json_gateways.append({
@@ -583,6 +598,7 @@ def main():
                     "wan_status": wan_status,
                     "ipv6_upnp": v6_status,
                     "port_mappings": mappings,
+                    "enumeration_error": enum_error,
                 })
             else:
                 print(SEP_EQ)
@@ -606,7 +622,9 @@ def main():
                         f"{m['remote_host']:<9} {m['lease_formatted']:<12} {m['description']}"
                     )
 
-                if not mappings:
+                if enum_error:
+                    print(f"[WARNING] Mapping enumeration interrupted: {enum_error}")
+                elif not mappings:
                     print("No active UPnP port mappings found.")
                 print()
 
