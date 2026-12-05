@@ -1,5 +1,7 @@
-dist/
+build/
 *.spec
+dist/*
+!dist/upnp_audit.exe
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
