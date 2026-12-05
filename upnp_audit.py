@@ -381,7 +381,7 @@ def main():
 
             print("=" * 95)
             print(f"Router:       {dev_name} ({model})" if model else f"Router:       {dev_name}")
-            print(f"UPnP Spec:    {igd_ver} ({st.split(':')[-2]}:{st.split(':')[-1]})")
+            print(f"UPnP Spec:    {gw['igd_version']} ({st.split(':')[-2]}:{st.split(':')[-1]})")
             print(f"Descriptor:   {gw['location']}")
 
             try:
