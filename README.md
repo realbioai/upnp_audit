@@ -28,6 +28,8 @@ python3 upnp_audit.py
 # Probe cross-device port mapping (secure_mode) and permanent lease restrictions safely
 python3 upnp_audit.py --test-map
 python3 upnp_audit.py --test-map 192.168.1.50
+python3 upnp_audit.py --gateway 192.168.222.1 --test-map
+python3 upnp_audit.py --gateway 192.168.222.1 --test-map 192.168.222.50
 
 # Delete a specific UPnP port mapping
 python3 upnp_audit.py --delete UDP 51820
