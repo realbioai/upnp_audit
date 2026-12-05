@@ -38,6 +38,14 @@ python3 upnp_audit.py --purge
 
 # Export structured JSON for logging or automated alerting
 python3 upnp_audit.py --json
+
+# Bypass SSDP multicast and query a gateway IP or descriptor URL directly
+python3 upnp_audit.py --gateway 192.168.1.1
+python3 upnp_audit.py --gateway http://192.168.1.1:1900/igd.xml
+
+# Combine --gateway with other modes (e.g., JSON export or security probing)
+python3 upnp_audit.py --gateway 192.168.1.1 --json
+python3 upnp_audit.py --gateway 192.168.1.1 --test-map
 ```
 
 ## Example Output
@@ -48,7 +56,7 @@ Scanning from local LAN IP: 192.168.1.25...
 ===============================================================================================
 Router:       HomeGateway (RouterOS)
 UPnP Spec:    IGDv1 (WANIPConnection:1)
-Descriptor:   [http://192.168.1.1:1900/igd.xml](http://192.168.1.1:1900/igd.xml)
+Descriptor:   http://192.168.1.1:1900/igd.xml
 WAN IP:       203.0.113.42  [Public IP (Direct internet reachability)]
 IPv6 UPnP:    Not advertised (no WANIPv6FirewallControl service)
 ===============================================================================================
@@ -65,6 +73,44 @@ PCP     (RFC 6887): Disabled / Filtered (No response)
 Note: NAT-PMP/PCP do not expose a mapping table by protocol design (privacy restriction).
 ```
 
+### Direct Gateway Mode (`--gateway`)
+
+By default, `upnp_audit.py` discovers routers by sending a UDP multicast `M-SEARCH` packet (`239.255.255.250:1900`) and listening for unicast UDP replies. Passing `--gateway` bypasses multicast discovery and fetches the router's UPnP descriptor directly over standard outbound TCP.
+
+**When to use `--gateway`:**
+- **Strict Host Firewalls (NAS & Hardened Servers):** Stateful firewalls (`iptables`, `pf`, Windows Firewall) frequently drop a router's unicast UDP reply to an outbound multicast packet unless inbound ephemeral UDP ports (`1024–65535`) are opened. Outbound TCP works automatically with zero firewall changes.
+- **VLANs & Routed Subnets:** Layer-2 multicast traffic does not cross subnet boundaries, whereas direct HTTP access to the gateway IP often works across segmented networks.
+- **Faster Automated Audits:** Skips the 3-second SSDP multicast listening window during scheduled cron jobs or monitoring checks.
+
+**How to use it:**
+- Supply a bare gateway IP (`--gateway 192.168.1.1`) to automatically probe common UPnP IGD descriptor ports and paths across major router vendors, or pass an explicit descriptor URL (`--gateway [http://192.168.1.1:5000/rootDesc.xml](http://192.168.1.1:5000/rootDesc.xml)`).
+- Because `--gateway` only controls how the router is located, it can be combined with any action or output flag (`--json`, `--test-map`, `--delete`, or `--purge`).
+
+**Combined usage examples:**
+
+```bash
+# 1. Direct gateway + structured JSON output (ideal for cron jobs / NAS logging)
+python3 upnp_audit.py --gateway 192.168.1.1 --json
+
+# 2. Direct gateway + active security probe (tests secure_mode & 0s leases)
+python3 upnp_audit.py --gateway 192.168.1.1 --test-map
+python3 upnp_audit.py --gateway 192.168.1.1 --test-map 192.168.1.50
+
+# 3. Direct gateway + targeted rule deletion
+python3 upnp_audit.py --gateway 192.168.1.1 --delete UDP 51820
+python3 upnp_audit.py --gateway 192.168.1.1 --delete TCP 8080 203.0.113.10
+
+# 4. Direct gateway + interactive bulk purge
+python3 upnp_audit.py --gateway 192.168.1.1 --purge
+
+# Using an explicit descriptor URL works identically with any flag
+python3 upnp_audit.py --gateway http://192.168.1.1:1900/igd.xml --json
+```
+
+**Notes on flag behavior:**
+- **Flag order doesn't matter:** `upnp_audit.py --json --gateway 192.168.1.1` and `upnp_audit.py --gateway 192.168.1.1 --json` work identically.
+- **One mode per run:** `--gateway` pairs with any single mode flag (`--json`, `--test-map`, `--delete`, or `--purge`), while those four modes remain mutually exclusive with one another.
+
 ## Interpreting the Security Checks
 
 - **Cross-Device Mapping (`secure_mode`):** Under strict IGD `secure_mode`, a router only allows a host to create or delete port mappings pointing to its own IP address, returning **UPnP Error 606 (`Action Not Authorized`)** for third-party requests. If `--test-map` reports `[OPEN] Cross-device mapping ALLOWED`, any device or malware on the LAN can open or hijack external port forwards targeting other LAN hosts.
@@ -76,3 +122,39 @@ Note: NAT-PMP/PCP do not expose a mapping table by protocol design (privacy rest
 - **`No UPnP Internet Gateway found` on Windows:** Windows blocks inbound SSDP multicast responses when the active network profile is set to **Public**. Switch the network profile to **Private** under **Settings > Network & internet** and re-run.
 - **Active VPN Client:** Full-tunnel VPN clients may override the default route used to detect the physical LAN adapter. Disconnect the VPN or configure split tunneling for local LAN traffic (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`) and multicast `239.255.255.250`.
 - **UPnP Disabled on Router:** If UPnP is disabled in your gateway settings, `upnp_audit.py` will still fall back to probing `<subnet>.1:5351` for NAT-PMP and PCP.
+- **SSDP Replies Blocked by Host Firewall:** If a host firewall drops inbound unicast UDP replies from the gateway, the script will report `"No UPnP Internet Gateway found."` Either add the scoped firewall rule below or pass `--gateway ROUTER_IP` to query the router directly over TCP.
+
+### Firewall Requirements for Automatic SSDP Discovery (Without `--gateway`)
+
+If you prefer to run `upnp_audit.py` using automatic multicast discovery instead of passing `--gateway`, any active host firewall on the machine running the script must permit the router's unicast SSDP reply.
+
+#### Why Stateful Firewalls Block SSDP Replies
+1. `upnp_audit.py` binds to a random ephemeral UDP port (`1024–65535`) and sends an `M-SEARCH` packet to the multicast address `239.255.255.250:1900`.
+2. Your gateway router responds with a **unicast** UDP packet from its LAN IP directly back to that ephemeral port.
+3. Because stateful firewalls (`iptables`, `nftables`, `pf`, Windows Firewall) cannot associate a unicast reply with an outbound multicast packet, they classify the response as unsolicited inbound traffic and drop it.
+
+#### Required Inbound Firewall Rule
+Create an inbound rule scoped strictly to your gateway router's LAN IP (for example, `192.168.1.1`) so that other arbitrary devices on the network cannot reach ephemeral ports:
+
+| Parameter | Value |
+| :--- | :--- |
+| **Direction** | Inbound |
+| **Protocol** | UDP |
+| **Destination Ports** | `1024–65535` *(or `32768–60999` on Linux hosts using default `ip_local_port_range`)* |
+| **Source IP** | Your gateway router's LAN IP (e.g., `192.168.1.1`) |
+| **Action** | Allow *(must sit above any catch-all Deny/Drop rule)* |
+
+#### Platform Examples
+
+* **Linux (`ufw`):**
+  ```bash
+  sudo ufw allow from 192.168.1.1 proto udp to any port 1024:65535
+  ```
+* **Linux (`iptables`):**
+  ```bash
+  sudo iptables -I INPUT -p udp -s 192.168.1.1 --dport 1024:65535 -j ACCEPT
+  ```
+* **NAS & Appliance Firewalls (Synology DSM, QNAP, etc.):**
+  Add a custom inbound **Allow** rule for **UDP** destination ports `1024–65535`, restrict **Source IP** to your gateway's specific IP address, and place the rule above the bottom **Deny** rule.
+* **Windows Defender Firewall:**
+  Set the active network adapter profile to **Private** (**Settings > Network & internet**), which allows local SSDP multicast replies by default.

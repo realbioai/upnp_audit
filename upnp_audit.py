@@ -312,69 +312,110 @@ def get_ipv6_firewall_status(control_url, service_type):
         return f"Advertised, but status query failed ({e})"
 
 
-def discover_igds(local_ip):
-    msg = (
-        'M-SEARCH * HTTP/1.1\r\n'
-        'HOST: 239.255.255.250:1900\r\n'
-        'ST: ssdp:all\r\n'
-        'MAN: "ssdp:discover"\r\n'
-        'MX: 2\r\n\r\n'
-    ).encode()
+def _parse_igd_descriptor(location, timeout=2.0):
+    xml_data = urllib.request.urlopen(location, timeout=timeout).read()
+    root = strip_ns(ET.fromstring(xml_data))
+    base_url = "/".join(location.split("/")[:3])
+    gw_host = location.split("/")[2].split(":")[0]
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((local_ip, 0))
-    sock.settimeout(3)
-    sock.sendto(msg, ("239.255.255.250", 1900))
+    found = []
+    v6_info = None
+    for service in root.findall(".//service"):
+        st = (service.findtext("serviceType") or "").strip()
+        cu = (service.findtext("controlURL") or "").strip()
+        if not cu:
+            continue
+        control_url = cu if cu.startswith("http") else f"{base_url.rstrip('/')}/{cu.lstrip('/')}"
 
-    locations = set()
-    try:
-        while True:
-            data, _ = sock.recvfrom(4096)
-            for line in data.decode(errors="ignore").splitlines():
-                if line.lower().startswith("location:"):
-                    locations.add(line.split(":", 1)[1].strip())
-    except socket.timeout:
-        pass
-    finally:
-        sock.close()
+        if "WANIPv6FirewallControl" in st:
+            v6_info = (st, control_url)
+        elif "WANIPConnection" in st or "WANPPPConnection" in st:
+            dev_name = (root.findtext(".//friendlyName") or "Unknown").strip()
+            model = (root.findtext(".//modelDescription") or root.findtext(".//modelName") or "").strip()
+            igd_ver = "IGDv2" if st.endswith(":2") else "IGDv1"
+            found.append({
+                "friendly_name": dev_name,
+                "model": model,
+                "location": location,
+                "gateway_ip": gw_host,
+                "service_type": st,
+                "control_url": control_url,
+                "igd_version": igd_ver,
+            })
+    return gw_host, found, v6_info
 
+
+def discover_igds(local_ip, target_gateway=None):
     gateways = []
     gateway_ips = set()
     ipv6_services = {}
 
-    for location in sorted(locations):
+    if target_gateway:
+        gw_clean = target_gateway.strip()
+        if gw_clean.startswith(("http://", "https://")):
+            candidates = [gw_clean]
+            gateway_ips.add(gw_clean.split("/")[2].split(":")[0])
+            stop_on_first = False
+        else:
+            gateway_ips.add(gw_clean)
+            candidates = [
+                f"http://{gw_clean}:1900/igd.xml",
+                f"http://{gw_clean}:5000/rootDesc.xml",
+                f"http://{gw_clean}:49152/gatedesc.xml",
+                f"http://{gw_clean}:49000/igddesc.xml",
+                f"http://{gw_clean}:80/igd.xml",
+                f"http://{gw_clean}:52869/gatedesc.xml",
+                f"http://{gw_clean}:37215/upnpdev.xml",
+            ]
+            stop_on_first = True
+
+        for url in candidates:
+            try:
+                gw_host, found, v6_info = _parse_igd_descriptor(url, timeout=0.8)
+                if v6_info:
+                    ipv6_services[gw_host] = v6_info
+                if found:
+                    gateways.extend(found)
+                    if stop_on_first:
+                        break
+            except Exception:
+                continue
+    else:
+        msg = (
+            'M-SEARCH * HTTP/1.1\r\n'
+            'HOST: 239.255.255.250:1900\r\n'
+            'ST: ssdp:all\r\n'
+            'MAN: "ssdp:discover"\r\n'
+            'MX: 2\r\n\r\n'
+        ).encode()
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind((local_ip, 0))
+        sock.settimeout(3)
+        sock.sendto(msg, ("239.255.255.250", 1900))
+
+        locations = set()
         try:
-            xml_data = urllib.request.urlopen(location, timeout=2).read()
-            root = strip_ns(ET.fromstring(xml_data))
-            base_url = "/".join(location.split("/")[:3])
-            gw_host = location.split("/")[2].split(":")[0]
+            while True:
+                data, _ = sock.recvfrom(4096)
+                for line in data.decode(errors="ignore").splitlines():
+                    if line.lower().startswith("location:"):
+                        locations.add(line.split(":", 1)[1].strip())
+        except socket.timeout:
+            pass
+        finally:
+            sock.close()
 
-            for service in root.findall(".//service"):
-                st = (service.findtext("serviceType") or "").strip()
-                cu = (service.findtext("controlURL") or "").strip()
-                if not cu:
-                    continue
-                control_url = cu if cu.startswith("http") else f"{base_url.rstrip('/')}/{cu.lstrip('/')}"
-
-                if "WANIPv6FirewallControl" in st:
-                    ipv6_services[gw_host] = (st, control_url)
-                elif "WANIPConnection" in st or "WANPPPConnection" in st:
+        for location in sorted(locations):
+            try:
+                gw_host, found, v6_info = _parse_igd_descriptor(location, timeout=2.0)
+                if v6_info:
+                    ipv6_services[gw_host] = v6_info
+                if found:
                     gateway_ips.add(gw_host)
-                    dev_name = (root.findtext(".//friendlyName") or "Unknown").strip()
-                    model = (root.findtext(".//modelDescription") or root.findtext(".//modelName") or "").strip()
-                    igd_ver = "IGDv2" if st.endswith(":2") else "IGDv1"
-
-                    gateways.append({
-                        "friendly_name": dev_name,
-                        "model": model,
-                        "location": location,
-                        "gateway_ip": gw_host,
-                        "service_type": st,
-                        "control_url": control_url,
-                        "igd_version": igd_ver,
-                    })
-        except Exception:
-            continue
+                    gateways.extend(found)
+            except Exception:
+                continue
 
     for gw in gateways:
         v6_info = ipv6_services.get(gw["gateway_ip"])
@@ -418,6 +459,11 @@ def main():
         description="Audit UPnP IGD port mappings, WAN IP/CGNAT status, and NAT-PMP/PCP support."
     )
     parser.add_argument(
+        "--gateway",
+        metavar="IP_OR_URL",
+        help="Bypass SSDP multicast and query a gateway IP or descriptor URL directly",
+    )
+    parser.add_argument(
         "--delete",
         nargs="+",
         metavar=("PROTO", "PORT"),
@@ -450,9 +496,10 @@ def main():
 
     local_ip = get_lan_ip()
     if not args.json:
-        print(f"Scanning from local LAN IP: {local_ip}...\n")
+        mode_note = f" (direct gateway: {args.gateway})" if args.gateway else ""
+        print(f"Scanning from local LAN IP: {local_ip}{mode_note}...\n")
 
-    gateways, gateway_ips = discover_igds(local_ip)
+    gateways, gateway_ips = discover_igds(local_ip, target_gateway=args.gateway)
 
     if args.delete:
         proto = args.delete[0]
@@ -530,9 +577,16 @@ def main():
 
     if not gateways:
         if not args.json:
-            print("No UPnP Internet Gateway found.")
-            print("Possible causes: UPnP is disabled, Windows network is set to 'Public', or a VPN is active.\n")
-        gateway_ips.add(".".join(local_ip.split(".")[:3]) + ".1")
+            if args.gateway:
+                print(f"No UPnP Internet Gateway descriptor found at {args.gateway}.\n")
+            else:
+                print("No UPnP Internet Gateway found.")
+                print("Possible causes: UPnP is disabled, host firewall blocks SSDP replies (try --gateway ROUTER_IP), or a VPN is active.\n")
+        if args.gateway:
+            gw_only = args.gateway.split("/")[2].split(":")[0] if "://" in args.gateway else args.gateway
+            gateway_ips.add(gw_only)
+        else:
+            gateway_ips.add(".".join(local_ip.split(".")[:3]) + ".1")
 
     if not args.delete and not args.test_map and not args.purge:
         probe_results = []
@@ -552,6 +606,7 @@ def main():
     script_name = os.path.basename(__file__)
     print(SEP_DASH)
     print("Commands:")
+    print(f"  Direct gateway:    python {script_name} --gateway ROUTER_IP")
     print(f"  Delete a mapping:  python {script_name} --delete PROTO EXT_PORT [REMOTE_HOST]")
     print(f"  Purge all rules:   python {script_name} --purge")
     print(f"  Test security:     python {script_name} --test-map [TARGET_IP]")
