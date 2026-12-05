@@ -290,6 +290,18 @@ def probe_natpmp_pcp(gateway_ip, local_ip):
     print("Note: NAT-PMP/PCP do not expose a mapping table by protocol design (privacy restriction).\n")
 
 
+def get_ipv6_firewall_status(control_url, service_type):
+    try:
+        tree = soap_call(control_url, service_type, "GetFirewallStatus")
+        fw_en = (tree.findtext(".//FirewallEnabled") or "").strip()
+        ph_ok = (tree.findtext(".//InboundPinholeAllowed") or "").strip()
+        fw_str = "Enabled" if fw_en in ("1", "true", "True") else f"Disabled ({fw_en or 'unknown'})"
+        ph_str = "Allowed" if ph_ok in ("1", "true", "True") else f"Blocked ({ph_ok or 'unknown'})"
+        return f"Firewall: {fw_str}, Inbound Pinholes: {ph_str}"
+    except Exception as e:
+        return f"Advertised, but status query failed ({e})"
+
+
 def discover_igds(local_ip):
     msg = (
         'M-SEARCH * HTTP/1.1\r\n'
@@ -318,6 +330,7 @@ def discover_igds(local_ip):
 
     gateways = []
     gateway_ips = set()
+    ipv6_services = {}
 
     for location in sorted(locations):
         try:
@@ -328,12 +341,15 @@ def discover_igds(local_ip):
 
             for service in root.findall(".//service"):
                 st = (service.findtext("serviceType") or "").strip()
-                if "WANIPConnection" in st or "WANPPPConnection" in st:
+                cu = (service.findtext("controlURL") or "").strip()
+                if not cu:
+                    continue
+                control_url = cu if cu.startswith("http") else f"{base_url.rstrip('/')}/{cu.lstrip('/')}"
+
+                if "WANIPv6FirewallControl" in st:
+                    ipv6_services[gw_host] = (st, control_url)
+                elif "WANIPConnection" in st or "WANPPPConnection" in st:
                     gateway_ips.add(gw_host)
-                    cu = (service.findtext("controlURL") or "").strip()
-                    if not cu:
-                        continue
-                    control_url = cu if cu.startswith("http") else f"{base_url.rstrip('/')}/{cu.lstrip('/')}"
                     dev_name = (root.findtext(".//friendlyName") or "Unknown").strip()
                     model = (root.findtext(".//modelDescription") or root.findtext(".//modelName") or "").strip()
                     igd_ver = "IGDv2" if st.endswith(":2") else "IGDv1"
@@ -349,6 +365,11 @@ def discover_igds(local_ip):
                     })
         except Exception:
             continue
+
+    for gw in gateways:
+        v6_info = ipv6_services.get(gw["gateway_ip"])
+        if v6_info:
+            gw["ipv6_service_type"], gw["ipv6_control_url"] = v6_info
 
     return gateways, gateway_ips
 
@@ -445,6 +466,12 @@ def main():
                 print(f"WAN IP:       {ext_ip}  [{check_cgnat(ext_ip)}]")
             except Exception:
                 print("WAN IP:       Could not query")
+
+            if gw.get("ipv6_control_url"):
+                v6_status = get_ipv6_firewall_status(gw["ipv6_control_url"], gw["ipv6_service_type"])
+                print(f"IPv6 UPnP:    {v6_status}")
+            else:
+                print("IPv6 UPnP:    Not advertised (no WANIPv6FirewallControl service)")
 
             print(SEP_EQ)
             print(f"{'PROTO':<6} {'EXT PORT':<9} {'INTERNAL CLIENT:PORT':<34} {'REMOTE':<9} {'LEASE':<12} DESCRIPTION")
