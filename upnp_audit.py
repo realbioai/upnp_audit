@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import struct
+import sys
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -454,6 +455,19 @@ def get_port_mappings(control_url, service_type):
     return mappings
 # --- END OF PART 3 ---
 
+def pause_if_standalone_console():
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        arr = (ctypes.c_uint * 2)()
+        count = ctypes.windll.kernel32.GetConsoleProcessList(arr, 2)
+        if count == 1:
+            input("\nPress Enter to exit...")
+    except Exception:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Audit UPnP IGD port mappings, WAN IP/CGNAT status, and NAT-PMP/PCP support."
@@ -603,17 +617,26 @@ def main():
             print(json.dumps(report, indent=2))
             return
 
-    script_name = os.path.basename(__file__)
+    if getattr(sys, "frozen", False):
+        cmd_prefix = os.path.basename(sys.executable)
+    else:
+        cmd_prefix = f"python {os.path.basename(__file__)}"
+
     print(SEP_DASH)
     print("Commands:")
-    print(f"  Direct gateway:    python {script_name} --gateway ROUTER_IP")
-    print(f"  Delete a mapping:  python {script_name} --delete PROTO EXT_PORT [REMOTE_HOST]")
-    print(f"  Purge all rules:   python {script_name} --purge")
-    print(f"  Test security:     python {script_name} --test-map [TARGET_IP]")
-    print(f"  JSON export:       python {script_name} --json")
-    print(f"  Show help:         python {script_name} --help")
+    print(f"  Direct gateway:    {cmd_prefix} --gateway ROUTER_IP")
+    print(f"  Delete a mapping:  {cmd_prefix} --delete PROTO EXT_PORT [REMOTE_HOST]")
+    print(f"  Purge all rules:   {cmd_prefix} --purge")
+    print(f"  Test security:     {cmd_prefix} --test-map [TARGET_IP]")
+    print(f"  JSON export:       {cmd_prefix} --json")
+    print(f"  Show help:         {cmd_prefix} --help")
     print(SEP_DASH)
 
 
 if __name__ == "__main__":
-    main()
+    json_mode = "--json" in sys.argv[1:]
+    try:
+        main()
+    finally:
+        if not json_mode:
+            pause_if_standalone_console()
