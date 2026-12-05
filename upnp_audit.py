@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+from datetime import datetime, timezone
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -62,7 +64,7 @@ def get_lan_ip():
 def resolve_hostname(ip_str):
     try:
         host = socket.gethostbyaddr(ip_str)[0]
-        return f" ({host.split('.')[0]})"
+        return host.split(".")[0]
     except Exception:
         return ""
 
@@ -133,9 +135,9 @@ def test_port_mapping(gw, local_ip, target_ip=None):
         target_ip = f"{prefix}.253" if local_ip.endswith(".254") else f"{prefix}.254"
 
     used_ports = {
-        (m["protocol"].upper(), int(m["external_port"]))
+        (m["protocol"].upper(), m["external_port"])
         for m in get_port_mappings(control_url, st)
-        if m["external_port"].isdigit()
+        if isinstance(m["external_port"], int)
     }
     probe_port = 54321
     while ("UDP", probe_port) in used_ports:
@@ -215,7 +217,8 @@ def purge_mappings(gateways):
     print(f"{'ROUTER':<14} {'PROTO':<6} {'EXT PORT':<9} {'INTERNAL CLIENT:PORT':<30} {'REMOTE':<9} DESCRIPTION")
     print(SEP_DASH)
     for gw, m in targets:
-        int_target = f"{m['internal_client']}:{m['internal_port']}{m['hostname']}"
+        host_suffix = f" ({m['hostname']})" if m["hostname"] else ""
+        int_target = f"{m['internal_client']}:{m['internal_port']}{host_suffix}"
         print(
             f"{gw['friendly_name'][:13]:<14} {m['protocol']:<6} {m['external_port']:<9} "
             f"{int_target:<30} {m['remote_host']:<9} {m['description']}"
@@ -241,10 +244,7 @@ def purge_mappings(gateways):
     print(f"\nPurge complete: {deleted}/{len(targets)} mapping(s) removed.\n")
 # --- END OF PART 2 ---
 
-def probe_natpmp_pcp(gateway_ip, local_ip):
-    print(SEP_EQ)
-    print(f"NAT-PMP / PCP Probe -> Gateway {gateway_ip}:5351")
-    print(SEP_EQ)
+def probe_natpmp_pcp(gateway_ip, local_ip, quiet=False):
     natpmp_status = "Disabled / Filtered (No response)"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((local_ip, 0))
@@ -285,9 +285,19 @@ def probe_natpmp_pcp(gateway_ip, local_ip):
     finally:
         sock.close()
 
-    print(f"NAT-PMP (RFC 6886): {natpmp_status}")
-    print(f"PCP     (RFC 6887): {pcp_status}")
-    print("Note: NAT-PMP/PCP do not expose a mapping table by protocol design (privacy restriction).\n")
+    if not quiet:
+        print(SEP_EQ)
+        print(f"NAT-PMP / PCP Probe -> Gateway {gateway_ip}:5351")
+        print(SEP_EQ)
+        print(f"NAT-PMP (RFC 6886): {natpmp_status}")
+        print(f"PCP     (RFC 6887): {pcp_status}")
+        print("Note: NAT-PMP/PCP do not expose a mapping table by protocol design (privacy restriction).\n")
+
+    return {
+        "gateway_ip": gateway_ip,
+        "natpmp": natpmp_status,
+        "pcp": pcp_status,
+    }
 
 
 def get_ipv6_firewall_status(control_url, service_type):
@@ -383,15 +393,17 @@ def get_port_mappings(control_url, service_type):
             tree = soap_call(control_url, service_type, "GetGenericPortMappingEntry", body)
             get = lambda tag: (tree.findtext(f".//{tag}") or "").strip()
             client_ip = get("NewInternalClient")
+            ext_raw = get("NewExternalPort")
+            int_raw = get("NewInternalPort")
             lease_raw = get("NewLeaseDuration")
             mappings.append({
                 "protocol": get("NewProtocol"),
-                "external_port": get("NewExternalPort"),
+                "external_port": int(ext_raw) if ext_raw.isdigit() else ext_raw,
                 "internal_client": client_ip,
-                "internal_port": get("NewInternalPort"),
-                "hostname": resolve_hostname(client_ip),
+                "internal_port": int(int_raw) if int_raw.isdigit() else int_raw,
+                "hostname": resolve_hostname(client_ip) or None,
                 "remote_host": get("NewRemoteHost") or chr(42),
-                "lease_seconds": lease_raw,
+                "lease_seconds": int(lease_raw) if lease_raw.isdigit() else lease_raw,
                 "lease_formatted": format_lease(lease_raw),
                 "description": get("NewPortMappingDescription"),
             })
@@ -423,16 +435,22 @@ def main():
         metavar="TARGET_IP",
         help="Probe cross-device mapping (secure_mode) and permanent lease behavior safely",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output audit results as structured JSON",
+    )
     args = parser.parse_args()
 
-    if sum(bool(x) for x in (args.delete, args.test_map, args.purge)) > 1:
-        parser.error("Use only one action flag at a time: --delete, --purge, or --test-map")
+    if sum(bool(x) for x in (args.delete, args.test_map, args.purge, args.json)) > 1:
+        parser.error("Use only one mode flag at a time: --delete, --purge, --test-map, or --json")
 
     if args.delete and len(args.delete) not in (2, 3):
         parser.error("--delete requires 2 or 3 arguments: PROTO EXT_PORT [REMOTE_HOST]")
 
     local_ip = get_lan_ip()
-    print(f"Scanning from local LAN IP: {local_ip}...\n")
+    if not args.json:
+        print(f"Scanning from local LAN IP: {local_ip}...\n")
 
     gateways, gateway_ips = discover_igds(local_ip)
 
@@ -449,54 +467,87 @@ def main():
     elif args.purge:
         purge_mappings(gateways)
     else:
+        json_gateways = []
         for gw in gateways:
             st = gw["service_type"]
             control_url = gw["control_url"]
             dev_name = gw["friendly_name"]
             model = gw["model"]
 
-            print(SEP_EQ)
-            print(f"Router:       {dev_name} ({model})" if model else f"Router:       {dev_name}")
-            print(f"UPnP Spec:    {gw['igd_version']} ({st.split(':')[-2]}:{st.split(':')[-1]})")
-            print(f"Descriptor:   {gw['location']}")
-
             try:
                 ip_tree = soap_call(control_url, st, "GetExternalIPAddress")
-                ext_ip = ip_tree.findtext(".//NewExternalIPAddress") or "Unavailable"
-                print(f"WAN IP:       {ext_ip}  [{check_cgnat(ext_ip)}]")
+                ext_ip = ip_tree.findtext(".//NewExternalIPAddress") or ""
+                wan_status = check_cgnat(ext_ip) if ext_ip else "Unavailable"
             except Exception:
-                print("WAN IP:       Could not query")
+                ext_ip = ""
+                wan_status = "Could not query"
 
             if gw.get("ipv6_control_url"):
                 v6_status = get_ipv6_firewall_status(gw["ipv6_control_url"], gw["ipv6_service_type"])
-                print(f"IPv6 UPnP:    {v6_status}")
             else:
-                print("IPv6 UPnP:    Not advertised (no WANIPv6FirewallControl service)")
-
-            print(SEP_EQ)
-            print(f"{'PROTO':<6} {'EXT PORT':<9} {'INTERNAL CLIENT:PORT':<34} {'REMOTE':<9} {'LEASE':<12} DESCRIPTION")
-            print(SEP_DASH)
+                v6_status = "Not advertised (no WANIPv6FirewallControl service)"
 
             mappings = get_port_mappings(control_url, st)
-            for m in mappings:
-                int_target = f"{m['internal_client']}:{m['internal_port']}{m['hostname']}"
-                print(
-                    f"{m['protocol']:<6} {m['external_port']:<9} {int_target:<34} "
-                    f"{m['remote_host']:<9} {m['lease_formatted']:<12} {m['description']}"
-                )
 
-            if not mappings:
-                print("No active UPnP port mappings found.")
-            print()
+            if args.json:
+                json_gateways.append({
+                    "friendly_name": dev_name,
+                    "model": model,
+                    "gateway_ip": gw["gateway_ip"],
+                    "upnp_spec": gw["igd_version"],
+                    "service_type": st,
+                    "descriptor_url": gw["location"],
+                    "wan_ip": ext_ip or None,
+                    "wan_status": wan_status,
+                    "ipv6_upnp": v6_status,
+                    "port_mappings": mappings,
+                })
+            else:
+                print(SEP_EQ)
+                print(f"Router:       {dev_name} ({model})" if model else f"Router:       {dev_name}")
+                print(f"UPnP Spec:    {gw['igd_version']} ({st.split(':')[-2]}:{st.split(':')[-1]})")
+                print(f"Descriptor:   {gw['location']}")
+                if ext_ip:
+                    print(f"WAN IP:       {ext_ip}  [{wan_status}]")
+                else:
+                    print(f"WAN IP:       {wan_status}")
+                print(f"IPv6 UPnP:    {v6_status}")
+                print(SEP_EQ)
+                print(f"{'PROTO':<6} {'EXT PORT':<9} {'INTERNAL CLIENT:PORT':<34} {'REMOTE':<9} {'LEASE':<12} DESCRIPTION")
+                print(SEP_DASH)
+
+                for m in mappings:
+                    host_suffix = f" ({m['hostname']})" if m["hostname"] else ""
+                    int_target = f"{m['internal_client']}:{m['internal_port']}{host_suffix}"
+                    print(
+                        f"{m['protocol']:<6} {m['external_port']:<9} {int_target:<34} "
+                        f"{m['remote_host']:<9} {m['lease_formatted']:<12} {m['description']}"
+                    )
+
+                if not mappings:
+                    print("No active UPnP port mappings found.")
+                print()
 
     if not gateways:
-        print("No UPnP Internet Gateway found.")
-        print("Possible causes: UPnP is disabled, Windows network is set to 'Public', or a VPN is active.\n")
+        if not args.json:
+            print("No UPnP Internet Gateway found.")
+            print("Possible causes: UPnP is disabled, Windows network is set to 'Public', or a VPN is active.\n")
         gateway_ips.add(".".join(local_ip.split(".")[:3]) + ".1")
 
     if not args.delete and not args.test_map and not args.purge:
+        probe_results = []
         for gw in sorted(gateway_ips):
-            probe_natpmp_pcp(gw, local_ip)
+            probe_results.append(probe_natpmp_pcp(gw, local_ip, quiet=args.json))
+
+        if args.json:
+            report = {
+                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "local_ip": local_ip,
+                "gateways": json_gateways,
+                "natpmp_pcp": probe_results,
+            }
+            print(json.dumps(report, indent=2))
+            return
 
     script_name = os.path.basename(__file__)
     print(SEP_DASH)
@@ -504,6 +555,7 @@ def main():
     print(f"  Delete a mapping:  python {script_name} --delete PROTO EXT_PORT [REMOTE_HOST]")
     print(f"  Purge all rules:   python {script_name} --purge")
     print(f"  Test security:     python {script_name} --test-map [TARGET_IP]")
+    print(f"  JSON export:       python {script_name} --json")
     print(f"  Show help:         python {script_name} --help")
     print(SEP_DASH)
 
