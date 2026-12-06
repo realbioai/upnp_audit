@@ -15,6 +15,8 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
+__version__ = "1.0.4"
+
 SEP_EQ = "".ljust(95, "=")
 SEP_DASH = "".ljust(95, "-")
 
@@ -583,6 +585,11 @@ def main():
         description="Audit UPnP IGD port mappings, WAN IP/CGNAT status, and NAT-PMP/PCP support."
     )
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s v{__version__}",
+    )
+    parser.add_argument(
         "--gateway",
         metavar="IP_OR_URL",
         help="Bypass SSDP multicast and query a gateway IP or descriptor URL directly",
@@ -627,10 +634,17 @@ def main():
     if args.check_port and len(args.check_port) not in (2, 3):
         parser.error("--check-port requires 2 or 3 arguments: PROTO EXT_PORT [REMOTE_HOST]")
 
+    if getattr(sys, "frozen", False):
+        prog_name = os.path.basename(sys.executable)
+        cmd_prefix = prog_name
+    else:
+        prog_name = os.path.basename(__file__)
+        cmd_prefix = f"python {prog_name}"
+
     local_ip = get_lan_ip()
     if not args.json:
         mode_note = f" (direct gateway: {args.gateway})" if args.gateway else ""
-        print(f"Scanning from local LAN IP: {local_ip}{mode_note}...\n")
+        print(f"{prog_name} v{__version__} | Scanning from local LAN IP: {local_ip}{mode_note}...\n")
 
     gateways, gateway_ips = discover_igds(local_ip, target_gateway=args.gateway)
 
@@ -741,6 +755,8 @@ def main():
 
         if args.json:
             report = {
+                "tool": "upnp_audit",
+                "version": __version__,
                 "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "local_ip": local_ip,
                 "gateways": json_gateways,
@@ -748,11 +764,6 @@ def main():
             }
             print(json.dumps(report, indent=2))
             return
-
-    if getattr(sys, "frozen", False):
-        cmd_prefix = os.path.basename(sys.executable)
-    else:
-        cmd_prefix = f"python {os.path.basename(__file__)}"
 
     print(SEP_DASH)
     print("Commands:")
@@ -762,6 +773,7 @@ def main():
     print(f"  Purge all rules:   {cmd_prefix} --purge")
     print(f"  Test security:     {cmd_prefix} --test-map [TARGET_IP]")
     print(f"  JSON export:       {cmd_prefix} --json")
+    print(f"  Show version:      {cmd_prefix} --version")
     print(f"  Show help:         {cmd_prefix} --help")
     print(SEP_DASH)
 

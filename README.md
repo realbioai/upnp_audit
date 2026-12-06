@@ -23,9 +23,23 @@ A zero-dependency Python CLI utility for auditing UPnP Internet Gateway Device (
 
 ## Usage
 
+All flags and arguments are identical whether you run the standalone Windows executable (`upnp_audit.exe`) or the Python script (`upnp_audit.py`). Simply substitute whichever command prefix matches your environment:
+
+| Environment | Command Prefix | Notes |
+| :--- | :--- | :--- |
+| **Windows (Standalone `.exe`)** | `upnp_audit.exe` | No Python installation required; double-click in Explorer for a standard audit or run in Command Prompt / PowerShell |
+| **Windows (Python installed)** | `python upnp_audit.py` | On Windows, `python` is standard (`python3` often triggers the Microsoft Store alias instead) |
+| **Linux / macOS / NAS (Direct)** | `./upnp_audit.py` | Runs directly via the `#!/usr/bin/env python3` shebang once marked executable (`chmod +x upnp_audit.py`) |
+| **Linux / macOS / NAS (Explicit)** | `python3 upnp_audit.py` | Explicit Python 3 invocation |
+
 ```bash
 # Run a full UPnP, WAN IP, IPv6 pinhole, and NAT-PMP/PCP audit
+upnp_audit.exe
 python3 upnp_audit.py
+
+# Display the active executable or script version
+upnp_audit.exe --version
+python3 upnp_audit.py --version
 
 # Query a single UPnP port mapping via GetSpecificPortMappingEntry
 python3 upnp_audit.py --check-port TCP 443
@@ -49,7 +63,7 @@ python3 upnp_audit.py --json
 
 # Bypass SSDP multicast and query a gateway IP or descriptor URL directly
 python3 upnp_audit.py --gateway 192.168.1.1
-python3 upnp_audit.py --gateway http://192.168.1.1:1900/igd.xml
+python3 upnp_audit.py --gateway [http://192.168.1.1:1900/igd.xml](http://192.168.1.1:1900/igd.xml)
 
 # Combine --gateway with other modes (e.g., JSON export, single-port lookup, or security probing)
 python3 upnp_audit.py --gateway 192.168.1.1 --json
@@ -60,12 +74,12 @@ python3 upnp_audit.py --gateway 192.168.1.1 --test-map
 ## Example Output
 
 ```text
-Scanning from local LAN IP: 192.168.1.25...
+upnp_audit.py v1.0.4 | Scanning from local LAN IP: 192.168.1.25...
 
 ===============================================================================================
 Router:       HomeGateway (RouterOS)
 UPnP Spec:    IGDv1 (WANIPConnection:1)
-Descriptor:   http://192.168.1.1:1900/igd.xml
+Descriptor:   [http://192.168.1.1:1900/igd.xml](http://192.168.1.1:1900/igd.xml)
 WAN IP:       203.0.113.42  [Public IP (Direct internet reachability)]
 IPv6 UPnP:    Not advertised (no WANIPv6FirewallControl service)
 ===============================================================================================
@@ -117,7 +131,7 @@ python3 upnp_audit.py --gateway 192.168.1.1 --delete TCP 8080 203.0.113.10
 python3 upnp_audit.py --gateway 192.168.1.1 --purge
 
 # Using an explicit descriptor URL works identically with any flag
-python3 upnp_audit.py --gateway http://192.168.1.1:1900/igd.xml --json
+python3 upnp_audit.py --gateway [http://192.168.1.1:1900/igd.xml](http://192.168.1.1:1900/igd.xml) --json
 ```
 
 **Notes on flag behavior:**
@@ -161,15 +175,15 @@ Create an inbound rule scoped strictly to your gateway router's LAN IP (for exam
 
 #### Platform Examples
 
-* **Linux (`ufw`):**
+- **Linux (`ufw`):**
   ```bash
   sudo ufw allow from 192.168.1.1 proto udp to any port 1024:65535
   ```
-* **Linux (`iptables`):**
+- **Linux (`iptables`):**
   ```bash
   sudo iptables -I INPUT -p udp -s 192.168.1.1 --dport 1024:65535 -j ACCEPT
   ```
-* **NAS & Appliance Firewalls (Synology DSM, QNAP, etc.):**
+- **NAS & Appliance Firewalls (Synology DSM, QNAP, etc.):**
   Add a custom inbound **Allow** rule for **UDP** destination ports `1024–65535`, restrict **Source IP** to your gateway's specific IP address, and place the rule above the bottom **Deny** rule.
-* **Windows Defender Firewall:**
+- **Windows Defender Firewall:**
   Set the active network adapter profile to **Private** (**Settings > Network & internet**), which allows local SSDP multicast replies by default.
