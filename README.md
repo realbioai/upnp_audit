@@ -15,6 +15,7 @@ A zero-dependency Python CLI utility for auditing UPnP Internet Gateway Device (
 - **Active Security Probing (`--test-map`):** Safely tests whether your router enforces `secure_mode` (blocking one LAN host from forwarding ports to another) and whether it allows permanent (`0`s) leases, automatically removing the temporary probe rule immediately afterward.
 - **Targeted & Bulk Remediation (`--delete`, `--purge`):** Remove individual mappings with UPnP SOAP fault decoding (`714 NoSuchEntryInArray`, `606 Action Not Authorized`) or interactively purge all active rules in one pass.
 - **Automation-Ready JSON Export (`--json`):** Outputs clean, structured JSON (including an `enumeration_error` field per gateway) suitable for cron jobs, scheduled tasks, `jq`, or PowerShell monitoring scripts.
+- **Resilient SOAP Handling & Fault Isolation:** Enforces `Connection: close` headers, detects embedded SOAP faults returned inside `HTTP 200 OK` responses, retries transient disconnects with backoff, and distinguishes normal end-of-table responses (**UPnP Error 713**) from connection drops (`RemoteDisconnected`) or authorization blocks (**UPnP Error 606**), printing a `[WARNING]` instead of falsely reporting an empty table.
 
 ## Requirements
 
@@ -74,7 +75,7 @@ python3 upnp_audit.py --gateway 192.168.1.1 --test-map
 ## Example Output
 
 ```text
-upnp_audit.py v1.0.4 | Scanning from local LAN IP: 192.168.1.25...
+upnp_audit.py v1.0.5 | Scanning from local LAN IP: 192.168.1.25...
 
 ===============================================================================================
 Router:       HomeGateway (RouterOS)
@@ -144,10 +145,12 @@ python3 upnp_audit.py --gateway [http://192.168.1.1:1900/igd.xml](http://192.168
 - **Permanent (`0`s) Leases:** Mappings with a `0`-second lease never expire automatically and remain open indefinitely unless explicitly deleted or cleared by a router reboot.
 - **Mapping Enumeration Warnings:** Only **UPnP Error 713 (`SpecifiedArrayIndexInvalid`)** indicates the true end of a router's mapping table. If a gateway drops the socket (`RemoteDisconnected`), refuses connections, or returns **UPnP Error 606**, `upnp_audit.py` prints a `[WARNING]` (and populates `enumeration_error` in `--json` mode) so incomplete or blocked queries are never mistaken for an empty table.
 - **NAT-PMP / PCP (`UDP 5351`):** Many consumer routers expose Apple's NAT-PMP or IETF Port Control Protocol alongside (or instead of) UPnP. Neither protocol allows clients to enumerate existing mappings by design, so an enabled daemon can hold active forwards invisible to UPnP inspection.
+- **Cross-Device Mapping (`secure_mode`):** Under strict IGD `secure_mode`, a router only allows a host to create or delete port mappings pointing to its own IP address, returning **UPnP Error 606 (`Action Not Authorized`)** or **402 (`Invalid Args`)** for third-party requests. If `--test-map` reports `[OPEN] Cross-device mapping ALLOWED`, any device or malware on the LAN can open or hijack external port forwards targeting other LAN hosts.
 
 ## Troubleshooting
 
 - **`No UPnP Internet Gateway found` on Windows:** Windows blocks inbound SSDP multicast responses when the active network profile is set to **Public**. Switch the network profile to **Private** under **Settings > Network & internet** and re-run.
+- **`No UPnP Internet Gateway found` on Android (Termux / Pydroid 3):** Android's Wi-Fi driver drops incoming SSDP multicast replies (`239.255.255.250:1900`) unless an app explicitly requests an Android `MulticastLock` via Java APIs. Because `upnp_audit.py` uses only the standard Python library, running it with no arguments on Android may return `No UPnP Internet Gateway found.` Passing `--gateway 192.168.1.1` (your router's LAN IP) bypasses multicast over standard outbound TCP and works reliably over Wi-Fi.
 - **Active VPN Client:** Full-tunnel VPN clients may override the default route used to detect the physical LAN adapter. Disconnect the VPN or configure split tunneling for local LAN traffic (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`) and multicast `239.255.255.250`.
 - **`Mapping enumeration interrupted` at index 0:** Some ISP-customized router firmwares block or crash their UPnP daemon when `GetGenericPortMappingEntry` is called. Use `--check-port PROTO PORT` to query specific ports individually or `--test-map` to verify whether mapping creation is permitted.
 - **UPnP Disabled on Router:** If UPnP is disabled in your gateway settings, `upnp_audit.py` will still fall back to probing `<subnet>.1:5351` for NAT-PMP and PCP.

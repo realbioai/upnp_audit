@@ -3,6 +3,7 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -15,7 +16,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 SEP_EQ = "".ljust(95, "=")
 SEP_DASH = "".ljust(95, "-")
@@ -128,8 +129,15 @@ def soap_call(control_url, service_type, action, body_xml="", retries=3):
             "Connection": "close",
         })
         try:
-            res = urllib.request.urlopen(req, timeout=3).read()
-            return strip_ns(ET.fromstring(res))
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                res = resp.read()
+                hdrs = resp.headers
+            tree = strip_ns(ET.fromstring(res))
+            if tree.find(".//Fault") is not None or tree.find(".//UPnPError") is not None:
+                raise urllib.error.HTTPError(
+                    control_url, 500, "SOAP Fault in HTTP 200 response", hdrs, io.BytesIO(res)
+                )
+            return tree
         except Exception as exc:
             if first_exc is None:
                 first_exc = exc
@@ -139,6 +147,18 @@ def soap_call(control_url, service_type, action, body_xml="", retries=3):
                 time.sleep(0.25 * (attempt + 1))
                 continue
             raise
+
+
+def verify_mapping_exists(control_url, service_type, protocol, ext_port, remote_host=""):
+    proto = protocol.upper()
+    body = b64d(DEL_B64).format(REMOTE=remote_host, PORT=ext_port, PROTO=proto)
+    try:
+        tree = soap_call(control_url, service_type, "GetSpecificPortMappingEntry", body)
+        client_ip = (tree.findtext(".//NewInternalClient") or "").strip()
+        int_port = (tree.findtext(".//NewInternalPort") or "").strip()
+        return bool(client_ip), client_ip, int_port
+    except Exception:
+        return False, "", ""
 
 
 def check_specific_mapping(control_url, service_type, protocol, ext_port, remote_host=""):
@@ -234,6 +254,9 @@ def test_port_mapping(gw, local_ip, target_ip=None):
         try:
             soap_call(control_url, st, "AddPortMapping", body)
             created = True
+            verified, _, _ = verify_mapping_exists(control_url, st, "UDP", probe_port)
+            if not verified:
+                return False, (200, "Unverified (router returned OK but mapping was not created)")
             return True, None
         except urllib.error.HTTPError as e:
             err_body = e.read().decode(errors="ignore")
@@ -259,15 +282,20 @@ def test_port_mapping(gw, local_ip, target_ip=None):
         print(f"[ERROR] UPnP service unreachable or dropped connection during probe ({upnp_code}).\n")
         return
 
-    if upnp_code == "606":
-        print(f"[SECURE] Cross-device mapping BLOCKED (HTTP {http_code}, UPnP Error 606 - secure_mode is ON).")
+    if upnp_code in ("606", "402"):
+        reason = (
+            "Action Not Authorized - secure_mode is ON"
+            if upnp_code == "606"
+            else "Invalid Args - router rejected third-party target IP"
+        )
+        print(f"[SECURE] Cross-device mapping BLOCKED (HTTP {http_code}, UPnP Error {upnp_code}: {reason}).")
         ok_self, err_self = try_add(local_ip, 0)
         if ok_self:
             print(f"[OPEN] Self-mapping with Permanent (0s) lease ALLOWED for {local_ip}.")
         elif err_self[0] == 0:
             print(f"[ERROR] Self-mapping probe interrupted ({err_self[1]}).")
         else:
-            print(f"[INFO] Self-mapping with 0s lease rejected (HTTP {err_self[0]}, UPnP Error {err_self[1]}).")
+            print(f"[INFO] Self-mapping with 0s lease also rejected (HTTP {err_self[0]}, UPnP Error {err_self[1]}).")
     else:
         print(f"[INFO] Cross-device + 0s lease rejected (HTTP {http_code}, UPnP Error {upnp_code}).")
         ok_timed, err_timed = try_add(target_ip, 60)
